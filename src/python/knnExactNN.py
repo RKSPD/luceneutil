@@ -522,14 +522,19 @@ def compute_exact_nn(doc_vectors_path, doc_dim, num_docs, query_vectors, metric,
   return result_ids, result_scores
 
 
-# see KnnGraphTester.formatExactNNKey; we only compute plain knn search (no parentJoin, filter or radius)
-def _exact_nn_key_prefix_suffix(doc_path, query_path, num_docs, metric, top_k):
-  """Return the parts of the exact NN key before and after the query range."""
+# see KnnGraphTester.formatExactNNKey; we only compute plain knn search (no parentJoin, filter or radius).  the key is
+# prefix + num_docs + mid + query range + suffix + top_k
+def _exact_nn_key_prefix(doc_path, query_path, metric):
   doc_name = Path(doc_path).name
-  query_name = Path(query_path).name
-  prefix = f"{doc_name}-{metric}-i{doc_name}-{num_docs}-q{query_name}-"
-  suffix = f"-{metric}-knn-{top_k}"
-  return prefix, suffix
+  return f"{doc_name}-{metric}-i{doc_name}-"
+
+
+def _exact_nn_key_mid(query_path):
+  return f"-q{Path(query_path).name}-"
+
+
+def _exact_nn_key_suffix(metric):
+  return f"-{metric}-knn-"
 
 
 def _exact_nn_query_range(num_query_vectors, query_start_index):
@@ -540,8 +545,14 @@ def _exact_nn_query_range(num_query_vectors, query_start_index):
 
 def format_exact_nn_key(doc_path, query_path, num_docs, num_query_vectors, metric, query_start_index, top_k):
   """Replicate KnnGraphTester.formatExactNNKey naming convention."""
-  prefix, suffix = _exact_nn_key_prefix_suffix(doc_path, query_path, num_docs, metric, top_k)
-  return prefix + _exact_nn_query_range(num_query_vectors, query_start_index) + suffix
+  return (
+    _exact_nn_key_prefix(doc_path, query_path, metric)
+    + str(num_docs)
+    + _exact_nn_key_mid(query_path)
+    + _exact_nn_query_range(num_query_vectors, query_start_index)
+    + _exact_nn_key_suffix(metric)
+    + str(top_k)
+  )
 
 
 def _atomic_write(rows, path, dtype):
@@ -573,19 +584,26 @@ def write_scores(scores, path):
   _atomic_write(scores, path, "<f4")
 
 
-def read_exact_nn(path, dtype):
-  """Read an exact NN .bin (dtype "<i4") or .scores (dtype "<f4") file into a list of per-query arrays."""
-  raw = np.fromfile(path, dtype="<i4")
+def read_exact_nn_slice(path, num_rows, offset, count):
+  """Return rows [offset, offset + count) of an exact NN .bin file holding num_rows rows, or None if it is malformed.
+
+  each row is its int32 length followed by its values; we skip over the other rows without reading them.
+  """
+  raw = np.memmap(path, dtype="<i4", mode="r")
   rows = []
   pos = 0
-  while pos < raw.size:
-    # the length is an int32 in both files (KnnGraphTester stores it as float bits in .scores)
+  for i in range(num_rows):
+    if pos >= raw.size:
+      return None
     length = int(raw[pos])
     end = pos + 1 + length
     if length < 0 or end > raw.size:
-      raise ValueError(f"incorrect file format for {path}")
-    rows.append(raw[pos + 1 : end].view(dtype))
+      return None
+    if offset <= i < offset + count:
+      rows.append(raw[pos + 1 : end])
     pos = end
+  if pos != raw.size:
+    return None
   return rows
 
 
@@ -597,46 +615,48 @@ def is_newer(path, *others):
   return all(os.path.getmtime(other) < path_mtime for other in others)
 
 
-def find_covering_exact_nn(out_dir, prefix, suffix, num_query_vectors, query_start_index, *sources):
-  """Find the smallest cached exact NN result, with the same key except for the query range, whose queries cover ours.
+def find_covering_exact_nn(out_dir, doc_path, query_path, num_docs, num_query_vectors, metric, query_start_index, top_k):
+  """Return a cached exact NN .bin that KnnGraphTester can derive our exact NN from, or None.
 
-  queries are independent of each other, so the exact NN of a sub-range of cached queries is just those rows.
-  returns (bin_path, scores_path, cached_query_start_index) or None.
+  see KnnGraphTester.readCachedExactNN: a cached result covers ours if its queries include ours, its topK is at least
+  ours, and, for each of our queries, its hits include our top_k hits among our first num_docs docs (always true if it
+  has our num_docs).  we only check that here: KnnGraphTester derives (and checks) our result itself when it runs.
   """
-  pattern = re.compile(re.escape(prefix) + r"(\d+)(?:-qs(\d+))?" + re.escape(suffix) + r"\.bin")
-  best = None
+  pattern = re.compile(
+    re.escape(_exact_nn_key_prefix(doc_path, query_path, metric))
+    + r"(\d+)"
+    + re.escape(_exact_nn_key_mid(query_path))
+    + r"(\d+)(?:-qs(\d+))?"
+    + re.escape(_exact_nn_key_suffix(metric))
+    + r"(\d+)\.bin"
+  )
+  candidates = []
   for bin_path in Path(out_dir).glob("*.bin"):
     m = pattern.fullmatch(bin_path.name)
     if m is None:
       continue
-    cached_count = int(m.group(1))
-    cached_start = int(m.group(2) or 0)
-    if (cached_count, cached_start) == (num_query_vectors, query_start_index):
+    cached_num_docs = int(m.group(1))
+    cached_count = int(m.group(2))
+    cached_start = int(m.group(3) or 0)
+    cached_top_k = int(m.group(4))
+    if cached_num_docs < num_docs or cached_top_k < top_k:
       continue
     if cached_start > query_start_index or query_start_index + num_query_vectors > cached_start + cached_count:
       continue
-    scores_path = bin_path.with_suffix(".scores")
-    if not scores_path.exists() or not is_newer(bin_path, *sources):
+    if not is_newer(bin_path, doc_path, query_path):
       continue
-    if best is None or cached_count < best[0]:
-      best = (cached_count, bin_path, scores_path, cached_start)
-  if best is None:
-    return None
-  return best[1:]
+    candidates.append((cached_top_k, cached_num_docs, cached_count, cached_start, bin_path))
 
-
-def derive_exact_nn(covering, num_query_vectors, query_start_index, nn_path, scores_path):
-  """Write the exact NN of our queries by slicing them out of a covering cached result."""
-  cached_bin_path, cached_scores_path, cached_start = covering
-  print(f"  deriving exact NN for {num_query_vectors} queries from cached {cached_bin_path}")
-  offset = query_start_index - cached_start
-  ids = read_exact_nn(cached_bin_path, "<i4")
-  scores = read_exact_nn(cached_scores_path, "<f4")
-  if len(ids) != len(scores) or len(ids) < offset + num_query_vectors:
-    raise ValueError(f"cached exact NN {cached_bin_path} has {len(ids)} ids and {len(scores)} scores rows; need {offset + num_query_vectors}")
-  # write scores first: KnnGraphTester only checks the .bin file, so it must be the last to appear
-  write_scores(scores[offset : offset + num_query_vectors], scores_path)
-  write_ids(ids[offset : offset + num_query_vectors], nn_path)
+  # try the cheapest to read first, as KnnGraphTester does
+  for cached_top_k, cached_num_docs, cached_count, cached_start, bin_path in sorted(candidates):
+    rows = read_exact_nn_slice(bin_path, cached_count, query_start_index - cached_start, num_query_vectors)
+    if rows is None:
+      logger.warning("  skipping malformed cached exact NN file %s", bin_path)
+      continue
+    # a row shorter than its topK holds all hits, so it has all of ours
+    if cached_num_docs == num_docs or all(len(row) < cached_top_k or np.count_nonzero(row < num_docs) >= top_k for row in rows):
+      return bin_path
+  return None
 
 
 def run_one(doc_vectors_path, query_vectors_path, dim, num_docs, num_query_vectors, metric, top_k, query_start_index, encoding):
@@ -648,26 +668,11 @@ def run_one(doc_vectors_path, query_vectors_path, dim, num_docs, num_query_vecto
   nn_path = out_dir / f"{key}.bin"
   scores_path = out_dir / f"{key}.scores"
 
-  # check expected file size: numQueryVectors * (topK + 1 length prefix) * 4 bytes
-  expected_size = num_query_vectors * (top_k + 1) * 4
-
-  # skip if cache is already valid (exists, right size, newer than source vectors)
-  if (
-    nn_path.exists()
-    and scores_path.exists()
-    and os.path.getsize(nn_path) == expected_size
-    and os.path.getsize(scores_path) == expected_size
-    and is_newer(nn_path, doc_vectors_path, query_vectors_path)
-  ):
-    logger.info("  SKIP (cached): %s", key)
-    return
-
-  # reuse a cached result for more queries (e.g. nquery 1000 -> 100) instead of recomputing
-  prefix, suffix = _exact_nn_key_prefix_suffix(doc_vectors_path, query_vectors_path, num_docs, metric, top_k)
-  covering = find_covering_exact_nn(out_dir, prefix, suffix, num_query_vectors, query_start_index, doc_vectors_path, query_vectors_path)
+  # KnnGraphTester derives our exact NN from a cached result that covers it (e.g. more queries, docs or topK), so we
+  # don't compute or write anything
+  covering = find_covering_exact_nn(out_dir, doc_vectors_path, query_vectors_path, num_docs, num_query_vectors, metric, query_start_index, top_k)
   if covering is not None:
-    print(f"\n--- deriving: {key} ---")
-    derive_exact_nn(covering, num_query_vectors, query_start_index, nn_path, scores_path)
+    logger.info("  SKIP (covered by cached %s): %s", covering.name, key)
     return
 
   print(f"\n--- computing: {key} ---")

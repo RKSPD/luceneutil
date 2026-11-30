@@ -17,6 +17,7 @@
 
 package knn;
 
+import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -29,10 +30,12 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
@@ -48,6 +51,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.IntFunction;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -796,7 +801,7 @@ public class KnnGraphTester implements FormatterLogger {
           if (outputPath != null) {
             testSearch(indexPath, queryPath, queryStartIndex, outputPath, null, metric);
           } else {
-            ExactNNResult exactNN = getExactNN(docVectorsPath, indexPath, queryPath, queryStartIndex, metric);
+            ExactNNResult exactNN = getExactNN(docVectorsPath, indexPath, queryPath, queryStartIndex, metric, filtered);
             if (allDistancesHistogram && vectorEncoding.equals(VectorEncoding.FLOAT32)) {
               computeAllDistancesSampled(queryPath, queryStartIndex, metric);
             }
@@ -1064,42 +1069,51 @@ public class KnnGraphTester implements FormatterLogger {
     if (queryStartIndex != 0) {
       queryRange += "-qs" + queryStartIndex;
     }
-    return formatExactNNKey(parentJoin, filterSelectivity, randomSeed, docPath, queryVectorsPath, numDocs, metric,
-                            queryRange, searchType, topK, resultSimilarity);
+    String limit = switch (searchType) {
+      case KNN -> Integer.toString(topK);
+      case RADIUS -> Float.toString(resultSimilarity);
+    };
+    return joinExactNNKey(s -> s, parentJoin, filterSelectivity, randomSeed, docPath, queryVectorsPath, metric, searchType,
+                          Integer.toString(numDocs), queryRange, limit);
   }
 
-  // queryRange is the number of query vectors, followed by "-qs<queryStartIndex>" when that is not 0
-  private static String formatExactNNKey(boolean parentJoin, Float filterSelectivity, Long randomSeed, Path docPath,
-                                         Path queryVectorsPath, int numDocs, String metric, String queryRange,
-                                         SearchType searchType, int topK, float resultSimilarity) {
-    List<String> suffix = new ArrayList<>();
-    suffix.add(metric);
+  /**
+   * Matches the file names of cached exact NN results that have the given key fields and any numDocs, query range and
+   * limit (topK, or resultSimilarity for radius search), captured in groups "numDocs", "count", "start" (absent when 0)
+   * and "limit".
+   */
+  private static Pattern exactNNKeyPattern(boolean parentJoin, Float filterSelectivity, Long randomSeed, Path docPath,
+                                           Path queryVectorsPath, String metric, SearchType searchType) {
+    return Pattern.compile(joinExactNNKey(Pattern::quote, parentJoin, filterSelectivity, randomSeed, docPath,
+                                          queryVectorsPath, metric, searchType,
+                                          "(?<numDocs>\\d+)", "(?<count>\\d+)(?:-qs(?<start>\\d+))?",
+                                          searchType == SearchType.KNN ? "(?<limit>\\d+)" : "(?<limit>.+)")
+                           + Pattern.quote(".bin"));
+  }
 
-    suffix.add("i" + docPath.getFileName());
-    suffix.add(Integer.toString(numDocs));
-
-    suffix.add("q" + queryVectorsPath.getFileName());
-    suffix.add(queryRange);
-
-    suffix.add(metric);
-
+  // the exact NN key layout, shared by formatExactNNKey and exactNNKeyPattern: quote is applied to the fixed parts of the
+  // key, but not to numDocs, queryRange and limit, so exactNNKeyPattern can pass regex groups for those
+  private static String joinExactNNKey(UnaryOperator<String> quote, boolean parentJoin, Float filterSelectivity,
+                                       Long randomSeed, Path docPath, Path queryVectorsPath, String metric,
+                                       SearchType searchType, String numDocs, String queryRange, String limit) {
+    List<String> parts = new ArrayList<>();
+    parts.add(quote.apply(docPath.getFileName().toString()));
+    parts.add(quote.apply(metric));
+    parts.add(quote.apply("i" + docPath.getFileName()));
+    parts.add(numDocs);
+    parts.add(quote.apply("q" + queryVectorsPath.getFileName()));
+    parts.add(queryRange);
+    parts.add(quote.apply(metric));
     if (parentJoin) {
-      suffix.add("parentJoin");
+      parts.add(quote.apply("parentJoin"));
     }
-
     if (filterSelectivity != null) {
-      suffix.add(filterSelectivity.toString());
-      suffix.add(String.valueOf(randomSeed));
+      parts.add(quote.apply(filterSelectivity.toString()));
+      parts.add(quote.apply(String.valueOf(randomSeed)));
     }
-
-    suffix.add(searchType.name().toLowerCase());
-    switch (searchType) {
-      case KNN -> suffix.add(Integer.toString(topK));
-      case RADIUS -> suffix.add(Float.toString(resultSimilarity));
-      default -> throw new IllegalArgumentException("Unsupported search type: " + searchType);
-    }
-    
-    return docPath.getFileName() + "-" + String.join("-", suffix);
+    parts.add(quote.apply(searchType.name().toLowerCase(Locale.ROOT)));
+    parts.add(limit);
+    return String.join(quote.apply("-"), parts);
   }
 
   private boolean isParentJoinIndex(Path indexPath) {
@@ -1783,11 +1797,12 @@ public class KnnGraphTester implements FormatterLogger {
   /** Returns the topK nearest neighbors for each target query.
    *
    * The method runs "numQueryVectors" target queries and returns "topK" nearest neighbors
-   * for each of them. Nearest Neighbors are computed using exact match.
+   * for each of them. Nearest Neighbors are computed using exact match, unless they can be derived from a cached
+   * exact NN result (see readCachedExactNN).
    */
   private ExactNNResult getExactNN(Path docPath, Path indexPath,
                              Path queryPath, int queryStartIndex,
-                             String metric) throws IOException, InterruptedException {
+                             String metric, Bits filtered) throws IOException, InterruptedException {
 
     String exactNNKey = formatExactNNKey(parentJoin, filterSelectivity, randomSeed, docPath, queryPath, numDocs, metric,
                                          numQueryVectors, queryStartIndex, searchType, topK, resultSimilarity);
@@ -1795,52 +1810,23 @@ public class KnnGraphTester implements FormatterLogger {
     log("exact nn key = %s\n", exactNNKey);
 
     // look in knn-exact-nn sub-directory for cached nn file
-    Path nnPath = Paths.get("knn-reuse", "exact-nn", exactNNKey + ".bin");
-    Path scoresPath = Paths.get("knn-reuse", "exact-nn", exactNNKey + ".scores");
-
-    // make sure the docs/queries source vectors were not changed since the cached .nn file was created:
-    boolean exists = Files.exists(nnPath);
-    boolean nnIsNewerThanVectors;
-
-    if (exists) {
-      nnIsNewerThanVectors = isNewer(nnPath, docPath, queryPath);
-    } else {
-      nnIsNewerThanVectors = false;
-    }
+    Path subdir = Paths.get("knn-reuse", "exact-nn");
+    Path nnPath = subdir.resolve(exactNNKey + ".bin");
+    Path scoresPath = subdir.resolve(exactNNKey + ".scores");
 
     ExactNNResult result;
-    ExactNNResult covering;
-    if (exists && nnIsNewerThanVectors) {
-      log("  read pre-cached exact match vectors from cache file \"" + nnPath + "\"\n");
-      int[][] ids = readExactNN(nnPath, numQueryVectors);
-      float[][] scores;
-      if (Files.exists(scoresPath)) {
-        log("  read pre-cached exact match scores from cache file \"" + scoresPath + "\"\n");
-        scores = readExactNNScores(scoresPath, numQueryVectors);
-      } else {
-        log("  no cached scores file found; scores will not be available\n");
-        scores = null;
-      }
-      result = new ExactNNResult(ids, scores);
-    } else if ((covering = readCoveringExactNN(docPath, queryPath, queryStartIndex, metric)) != null) {
-      result = covering;
-      // write scores first: only the .bin file is checked, so it must be the last to appear
-      if (result.scores() != null) {
+    CachedExactNN cached = readCachedExactNN(subdir, docPath, queryPath, queryStartIndex, metric, filtered);
+    if (cached != null) {
+      result = cached.result();
+      // we don't cache derived results, since we can always derive them again, but we write their scores so the exact
+      // NN scores histogram (see EXACT_NN_SCORES_PATH below) covers just our queries
+      if (cached.source().equals(nnPath) == false && result.scores() != null) {
         writeExactNNScores(result.scores(), scoresPath);
       }
-      writeExactNN(result.ids(), nnPath);
     } else {
-      String reason;
-      if (exists) {
-        assert nnIsNewerThanVectors == false;
-        reason = "doc or quqery vectors files is newer tha cached exact-nn results";
-      } else {
-        reason = "exact-nn results don't exist";
-      }
-      log("  now compute brute-force exact KNN matches: %s\n", reason);
+      log("  now compute brute-force exact KNN matches: no up to date cached exact-nn results cover our queries\n");
       long startNS = System.nanoTime();
 
-      Path subdir = Paths.get("knn-reuse", "exact-nn");
       if (Files.exists(subdir) == false) {
         Files.createDirectories(subdir);
       }
@@ -1853,8 +1839,9 @@ public class KnnGraphTester implements FormatterLogger {
         result = computeExactNN(queryPath, queryStartIndex);
       }
       log("\n");
-      writeExactNN(result.ids(), nnPath);
+      // write scores first: only the .bin file is looked up, so it must be the last to appear
       writeExactNNScores(result.scores(), scoresPath);
+      writeExactNN(result.ids(), nnPath);
       long elapsedMS = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNS); // ns -> ms
       log("took %.3f sec to compute brute-force exact matches\n", elapsedMS / 1000.);
     }
@@ -1877,137 +1864,217 @@ public class KnnGraphTester implements FormatterLogger {
     return true;
   }
 
+  // our exact NN result, and the cached .bin file it came from
+  private record CachedExactNN(ExactNNResult result, Path source) {}
+
+  // a cached exact NN .bin file; topK is -1 for radius search. filterDown is true if it is a plain KNN result (no filter
+  // or parentJoin) that we derive ours from by keeping, for each query, the first topK hits that are in our first
+  // numDocs docs and pass our filter
+  private record ExactNNCandidate(Path path, int numDocs, int numQueries, int queryStartIndex, int topK,
+                                  boolean filterDown) {}
+
   /**
-   * Looks in knn-reuse/exact-nn for a cached exact NN result whose key differs from ours only in the query range, and
-   * whose queries cover ours (e.g. 1000 queries cached, 100 wanted).  Each query's exact NN is independent of the
-   * others, so our result is just those rows.  Returns null if there is no such (up to date) cached result.
+   * Looks in dir for an (up to date) cached exact NN result that covers our queries, and slices our queries' rows out
+   * of it, reading just those.  Each query's exact NN is independent of the others, so e.g. a result cached for 1000
+   * queries covers any 100 of them.  A KNN result for a larger topK covers ours too: our topK hits are its first topK.
+   * And a plain KNN result (no filter or parentJoin) for at least our numDocs covers ours, filtered or not, for each query
+   * where its hits include topK of our docs: those are our topK hits.  Returns null if no cached result covers every one
+   * of our queries.
    */
-  private ExactNNResult readCoveringExactNN(Path docPath, Path queryPath, int queryStartIndex, String metric)
-      throws IOException {
-    String placeholder = "\u0000";
-    String template = formatExactNNKey(parentJoin, filterSelectivity, randomSeed, docPath, queryPath, numDocs, metric,
-                                       placeholder, searchType, topK, resultSimilarity);
-    int at = template.indexOf(placeholder);
-    Pattern pattern = Pattern.compile(Pattern.quote(template.substring(0, at)) + "(\\d+)(?:-qs(\\d+))?"
-                                      + Pattern.quote(template.substring(at + placeholder.length())) + "\\.bin");
-    Path subdir = Paths.get("knn-reuse", "exact-nn");
-    if (Files.exists(subdir) == false) {
+  private CachedExactNN readCachedExactNN(Path dir, Path docPath, Path queryPath, int queryStartIndex, String metric,
+                                          Bits filtered) throws IOException {
+    if (Files.exists(dir) == false) {
       return null;
     }
+    boolean canFilterDown = searchType == SearchType.KNN && parentJoin == false;
+    List<Pattern> patterns = new ArrayList<>();
+    patterns.add(exactNNKeyPattern(parentJoin, filterSelectivity, randomSeed, docPath, queryPath, metric, searchType));
+    if (canFilterDown && filterSelectivity != null) {
+      patterns.add(exactNNKeyPattern(false, null, null, docPath, queryPath, metric, SearchType.KNN));
+    }
 
-    // pick the smallest covering result, so we read the least
-    Path bestPath = null;
-    int bestCount = 0;
-    int bestStart = 0;
-    try (DirectoryStream<Path> stream = Files.newDirectoryStream(subdir, "*.bin")) {
+    List<ExactNNCandidate> candidates = new ArrayList<>();
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "*.bin")) {
       for (Path path : stream) {
-        Matcher m = pattern.matcher(path.getFileName().toString());
-        if (m.matches() == false) {
-          continue;
-        }
-        int cachedCount = Integer.parseInt(m.group(1));
-        int cachedStart = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
-        if (cachedCount == numQueryVectors && cachedStart == queryStartIndex) {
-          continue;
-        }
-        if (cachedStart > queryStartIndex || (long) queryStartIndex + numQueryVectors > (long) cachedStart + cachedCount) {
-          continue;
-        }
-        if (isNewer(path, docPath, queryPath) == false) {
-          continue;
-        }
-        if (bestPath == null || cachedCount < bestCount) {
-          bestPath = path;
-          bestCount = cachedCount;
-          bestStart = cachedStart;
+        for (int i = 0; i < patterns.size(); i++) {
+          Matcher m = patterns.get(i).matcher(path.getFileName().toString());
+          if (m.matches() == false) {
+            continue;
+          }
+          // the first pattern has our own filter and parentJoin, so it matches plain results only if we are plain too
+          boolean filterDown = canFilterDown && (i == 1 || filterSelectivity == null);
+          int cachedNumDocs = Integer.parseInt(m.group("numDocs"));
+          int cachedNumQueries = Integer.parseInt(m.group("count"));
+          int cachedStart = m.group("start") == null ? 0 : Integer.parseInt(m.group("start"));
+          int cachedTopK;
+          if (searchType == SearchType.KNN) {
+            cachedTopK = Integer.parseInt(m.group("limit"));
+            if (cachedTopK < topK) {
+              continue;
+            }
+          } else {
+            cachedTopK = -1;
+            if (m.group("limit").equals(Float.toString(resultSimilarity)) == false) {
+              continue;
+            }
+          }
+          if (filterDown ? cachedNumDocs < numDocs : cachedNumDocs != numDocs) {
+            continue;
+          }
+          if (cachedStart > queryStartIndex
+              || (long) queryStartIndex + numQueryVectors > (long) cachedStart + cachedNumQueries) {
+            continue;
+          }
+          if (isNewer(path, docPath, queryPath) == false) {
+            continue;
+          }
+          candidates.add(new ExactNNCandidate(path, cachedNumDocs, cachedNumQueries, cachedStart, cachedTopK, filterDown));
         }
       }
     }
-    if (bestPath == null) {
+
+    // try the cheapest to read first; we stop at the first that covers all our queries
+    candidates.sort(Comparator.comparingInt(ExactNNCandidate::topK)
+                    .thenComparingInt(ExactNNCandidate::numDocs)
+                    .thenComparingInt(ExactNNCandidate::numQueries));
+    for (ExactNNCandidate candidate : candidates) {
+      ExactNNResult result = deriveExactNN(candidate, docPath, queryPath, queryStartIndex, filtered);
+      if (result != null) {
+        return new CachedExactNN(result, candidate.path());
+      }
+    }
+    return null;
+  }
+
+  // returns null if the candidate does not cover all our queries, or is malformed
+  private ExactNNResult deriveExactNN(ExactNNCandidate candidate, Path docPath, Path queryPath, int queryStartIndex,
+                                      Bits filtered) throws IOException {
+    int offset = queryStartIndex - candidate.queryStartIndex();
+    int[][] cachedIds = readExactNNSlice(candidate.path(), candidate.numQueries(), offset, numQueryVectors);
+    if (cachedIds == null) {
+      log("  WARNING: skipping malformed cached exact NN file \"%s\"\n", candidate.path());
       return null;
     }
 
-    log("  derive exact match vectors for %d queries from cache file \"%s\"\n", numQueryVectors, bestPath);
-    int offset = queryStartIndex - bestStart;
-    int[][] ids = Arrays.copyOfRange(readExactNN(bestPath, bestCount), offset, offset + numQueryVectors);
-    float[][] scores = null;
-    Path bestScoresPath = bestPath.resolveSibling(bestPath.getFileName().toString().replaceFirst("\\.bin$", ".scores"));
-    if (Files.exists(bestScoresPath)) {
-      scores = Arrays.copyOfRange(readExactNNScores(bestScoresPath, bestCount), offset, offset + numQueryVectors);
-    } else {
-      log("  no cached scores file found; scores will not be available\n");
+    // scores are optional: they only feed the exact NN scores histogram
+    Path scoresPath = candidate.path().resolveSibling(
+        candidate.path().getFileName().toString().replaceFirst("\\.bin$", ".scores"));
+    int[][] cachedScoreBits = null;
+    if (Files.exists(scoresPath) && isNewer(scoresPath, docPath, queryPath)) {
+      cachedScoreBits = readExactNNSlice(scoresPath, candidate.numQueries(), offset, numQueryVectors);
+      for (int i = 0; cachedScoreBits != null && i < numQueryVectors; i++) {
+        if (cachedScoreBits[i].length != cachedIds[i].length) {
+          cachedScoreBits = null;
+        }
+      }
+      if (cachedScoreBits == null) {
+        log("  WARNING: ignoring malformed cached exact NN scores file \"%s\"\n", scoresPath);
+      }
     }
+
+    int[][] ids = new int[numQueryVectors][];
+    float[][] scores = cachedScoreBits == null ? null : new float[numQueryVectors][];
+    IntArrayList kept = new IntArrayList();
+    for (int i = 0; i < numQueryVectors; i++) {
+      int[] row = cachedIds[i];
+      kept.clear();
+      for (int j = 0; j < row.length && (candidate.topK() == -1 || kept.size() < topK); j++) {
+        int id = row[j];
+        if (candidate.filterDown() == false
+            || (id < numDocs && (filtered == null || filtered.get(id)))) {
+          kept.add(j);
+        }
+      }
+      // a row shorter than its topK holds all hits, so it has all of ours even if we kept fewer than topK
+      if (candidate.topK() != -1 && kept.size() < topK && row.length >= candidate.topK()) {
+        log("  cached exact NN \"%s\" does not have our top %d hits for query %d\n",
+            candidate.path(), topK, queryStartIndex + i);
+        return null;
+      }
+      ids[i] = new int[kept.size()];
+      for (int k = 0; k < kept.size(); k++) {
+        ids[i][k] = row[kept.get(k)];
+      }
+      if (scores != null) {
+        scores[i] = new float[kept.size()];
+        for (int k = 0; k < kept.size(); k++) {
+          scores[i][k] = Float.intBitsToFloat(cachedScoreBits[i][kept.get(k)]);
+        }
+      }
+    }
+    log("  derived exact match vectors for %d queries from cache file \"%s\"\n", numQueryVectors, candidate.path());
     return new ExactNNResult(ids, scores);
   }
 
-  private int[][] readExactNN(Path nnPath, int count) throws IOException {
-    int[][] result = new int[count][];
-    try (FileChannel in = FileChannel.open(nnPath)) {
-      IntBuffer intBuffer =
-        in.map(FileChannel.MapMode.READ_ONLY, 0, in.size())
-              .order(ByteOrder.LITTLE_ENDIAN)
-              .asIntBuffer();
-      for (int i = 0; i < count; i++) {
-        result[i] = new int[intBuffer.get()];
-        intBuffer.get(result[i]);
+  /**
+   * Returns rows [offset, offset + count) of a cached exact NN .bin or .scores file holding numRows rows, each its length
+   * followed by its values (scores are returned as their raw int bits), skipping over the other rows without reading
+   * them.  Returns null if the file is malformed, e.g. truncated.
+   */
+  private static int[][] readExactNNSlice(Path path, int numRows, int offset, int count) throws IOException {
+    int[][] rows = new int[count][];
+    try (FileChannel in = FileChannel.open(path)) {
+      if (in.size() % Integer.BYTES != 0) {
+        return null;
       }
-      if (intBuffer.position() < intBuffer.capacity()) {
-        throw new IllegalStateException("incorrect file format for " + nnPath);
+      IntBuffer buffer = in.map(FileChannel.MapMode.READ_ONLY, 0, in.size())
+                           .order(ByteOrder.LITTLE_ENDIAN)
+                           .asIntBuffer();
+      for (int i = 0; i < numRows; i++) {
+        if (buffer.hasRemaining() == false) {
+          return null;
+        }
+        int length = buffer.get();
+        if (length < 0 || length > buffer.remaining()) {
+          return null;
+        }
+        if (i >= offset && i < offset + count) {
+          rows[i - offset] = new int[length];
+          buffer.get(rows[i - offset]);
+        } else {
+          buffer.position(buffer.position() + length);
+        }
+      }
+      if (buffer.hasRemaining()) {
+        return null;
       }
     }
-    return result;
+    return rows;
   }
 
   private void writeExactNN(int[][] nn, Path nnPath) throws IOException {
     log("\nwriting true nearest neighbors to cache file \"" + nnPath + "\"\n");
-    try (OutputStream out = Files.newOutputStream(nnPath)) {
-      byte[] buffer = new byte[4096];
-      ByteBuffer tmp = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN);
-      for (int i = 0; i < numQueryVectors; i++) {
-        int size = (nn[i].length + 1) * Integer.BYTES;
-        if (size > buffer.length) {
-          buffer = ArrayUtil.grow(buffer, size);
-          tmp = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN);
-        }
-        tmp.asIntBuffer().put(nn[i].length).put(nn[i]);
-        out.write(buffer, 0, size);
-      }
-    }
+    writeExactNNRows(nnPath, nn.length, i -> nn[i]);
   }
 
   private void writeExactNNScores(float[][] scores, Path scoresPath) throws IOException {
     log("writing exact NN scores to cache file \"" + scoresPath + "\"\n");
-    try (OutputStream out = Files.newOutputStream(scoresPath)) {
-      byte[] buffer = new byte[4096];
-      ByteBuffer tmp = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN);
-      for (int i = 0; i < numQueryVectors; i++) {
-        int size = (scores[i].length + 1) * Float.BYTES;
-        if (size > buffer.length) {
-          buffer = ArrayUtil.grow(buffer, size);
-          tmp = ByteBuffer.wrap(buffer).order(ByteOrder.LITTLE_ENDIAN);
-        }
-        tmp.asFloatBuffer().put(Float.intBitsToFloat(scores[i].length)).put(scores[i]);
-        out.write(buffer, 0, size);
+    writeExactNNRows(scoresPath, scores.length, i -> {
+      int[] bits = new int[scores[i].length];
+      for (int j = 0; j < bits.length; j++) {
+        bits[j] = Float.floatToRawIntBits(scores[i][j]);
       }
-    }
+      return bits;
+    });
   }
 
-  private float[][] readExactNNScores(Path scoresPath, int count) throws IOException {
-    float[][] scores = new float[count][];
-    try (FileChannel in = FileChannel.open(scoresPath)) {
-      FloatBuffer floatBuffer =
-        in.map(FileChannel.MapMode.READ_ONLY, 0, in.size())
-              .order(ByteOrder.LITTLE_ENDIAN)
-              .asFloatBuffer();
-      for (int i = 0; i < count; i++) {
-        scores[i] = new float[Float.floatToIntBits(floatBuffer.get())];
-        floatBuffer.get(scores[i]);
+  // writes each row as its length followed by its values, into a temp file that we then rename into place, so a crashed
+  // or concurrent run never sees a partially written file
+  private static void writeExactNNRows(Path path, int numRows, IntFunction<int[]> rows) throws IOException {
+    Path tmp = Files.createTempFile(path.getParent(), path.getFileName().toString(), ".tmp");
+    try {
+      try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(tmp))) {
+        for (int i = 0; i < numRows; i++) {
+          int[] row = rows.apply(i);
+          ByteBuffer buffer = ByteBuffer.allocate((row.length + 1) * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+          buffer.asIntBuffer().put(row.length).put(row);
+          out.write(buffer.array());
+        }
       }
-      if (floatBuffer.position() < floatBuffer.capacity()) {
-        throw new IllegalStateException("incorrect file format for " + scoresPath);
-      }
+      Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    } finally {
+      Files.deleteIfExists(tmp);
     }
-    return scores;
   }
 
   /** Compute sampled all query x doc distances and write to a binary file for histogram generation. */
